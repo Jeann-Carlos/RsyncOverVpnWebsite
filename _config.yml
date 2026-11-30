@@ -1,0 +1,15 @@
+# GitHub Pages only publishes the README as the project page.
+# The Flask app cannot run on Pages, and its vendored front-end assets
+# include Jekyll template files that break the Pages build.
+title: RsyncOverVpnWebsite
+exclude:
+  - apps
+  - tests
+  - nginx
+  - Dockerfile
+  - docker-compose.yml
+  - gunicorn-cfg.py
+  - run.py
+  - requirements.txt
+  - requirements-dev.txt
+  - .env.example
