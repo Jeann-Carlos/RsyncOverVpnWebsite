@@ -1,5 +1,14 @@
 .git
+.github
+.idea
+.venv
+venv
+env
+.env
 __pycache__
 *.pyc
 *.pyo
 *.pyd
+*.sqlite3
+.pytest_cache
+tests

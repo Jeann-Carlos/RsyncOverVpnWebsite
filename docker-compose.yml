@@ -1,28 +1,54 @@
-version: '3.8'
 services:
-  appseed-app:
-    container_name: appseed_app
-    restart: always
-    env_file: .env
+  db:
+    image: mariadb:11
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${DB_NAME:-invlab}
+      MARIADB_USER: ${DB_USERNAME:-rsync}
+      MARIADB_PASSWORD: ${DB_PASS:?Set DB_PASS in .env}
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+    volumes:
+      - db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - db_network
+
+  app:
     build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      RESULTS_DIR: /results
+    volumes:
+      - ${RESULTS_DIR_HOST:-/home/client_rrsync/results}:/results
+    depends_on:
+      db:
+        condition: service_healthy
     networks:
       - db_network
       - web_network
+
   nginx:
-    container_name: nginx
-    restart: always
-    image: "nginx:latest"
+    image: nginx:1.27-alpine
+    restart: unless-stopped
     ports:
       - "85:85"
     volumes:
-      - ./nginx:/etc/nginx/conf.d
+      - ./nginx:/etc/nginx/conf.d:ro
+    depends_on:
+      - app
     networks:
       - web_network
-    depends_on: 
-      - appseed-app
+
+volumes:
+  db-data:
+
 networks:
   db_network:
-    driver: bridge
   web_network:
-    driver: bridge
- 

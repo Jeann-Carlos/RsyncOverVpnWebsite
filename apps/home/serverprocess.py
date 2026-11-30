@@ -1,230 +1,142 @@
+"""Load finished AutoRecon/nmap results that clients rsync to this server.
+
+Layout of RESULTS_DIR (written by the client scripts):
+
+    finished/<client_vpn_ip>                     empty marker: this client's scan is complete
+    <client_vpn_ip>/results/<host_ip>/scans/_full_tcp_nmap.txt
+
+Each finished client is loaded in one transaction. Its marker is removed only
+after the commit succeeds, so a failed load is retried on the next run.
+"""
+
 import logging
 import os
 import re
-import datetime
-import mariadb
-from database_cursor import conn,cur
+import threading
+from datetime import datetime, timedelta
+
+from apps import db
+from apps.authentication.models import Client, Host, HostLog, Service, ServiceLog
+
+log = logging.getLogger(__name__)
+
+_ingest_lock = threading.Lock()
+
+# "22/tcp   open  ssh   OpenSSH 8.2p1" -> port, protocol, state, service name
+PORT_LINE = re.compile(r'^[ \t]*(\d+)/([a-z]+)[ \t]+(\S+)(?:[ \t]+(\S+))?', re.MULTILINE)
+MAC_LINE = re.compile(r'MAC Address: ([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})')
+# Folder names become database values and page text: allow IPs and hostnames only.
+SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$')
+SCAN_FILE = os.path.join('scans', '_full_tcp_nmap.txt')
 
 
-'''
-  Inserts Host services to log_servicios (depreciated)
-
-          Parameters:
-                  cur_host_service_id (int): cur host service id
-                  services (list): the list of services belonging to our service id
-
-          Returns:
-                  None : if there are no services
-'''
-def insertHostServiceLogs(cur_host_service_id, services):
-    if services is None:
-        return None
-    for service in services:
-        try:
-            cur.execute(
-                f"insert into log_servicios (status,nombre,SERVICIOS_ID) values ('{service[2]}','{service[3]}','{cur_host_service_id}')")
-        except mariadb.IntegrityError:
-            print(f'Already added {service} in the log')
-        except mariadb.ProgrammingError:
-            pass
-    conn.commit()
-
-
-# Removes file that signifies a scan has finished
-def removeFinishedScan(cur_host_ip):
-    os.remove(f'/home/client_rrsync/results/finished/{cur_host_ip}')
-
-'''
-  Gets Host services to information
-
-          Parameters:
-                  filecontent (int): contains the data extracted from autorecon unsanitized
-                
-
-          Returns:
-                  Nothing
-  '''
-def getHostServicesInfo(filecontent):
+def parse_services(text):
+    """Return one dict per open port line, ignoring repeated port/protocol pairs."""
     services = []
-
-    service = ["NONE", "NONE", "NONE", "NONE"]
-    portstate_patt = re.compile(r"\s(\d+/[a-z].*)")
-    if portstate_patt.search(filecontent):
-        for port_info in portstate_patt.findall(filecontent):
-            try:
-                parsing = port_info.split()
-                portprotocol = parsing[0]
-                service[0] = portprotocol.split('/')[0]
-                service[1] = portprotocol.split('/')[1]
-
-                status = parsing[1]
-                service[2] = status
-
-                name = parsing[2]
-                service[3] = name
-
-            except IndexError:
-                pass
-            finally:
-                services.append(service.copy())
-        return services
-
-
-'''
-  Inserts Host services to log_servicios 
-
-          Parameters:
-                  cur_host_service_id (int): cur host service id
-                  services (list): the list of services belonging to our service id
-
-          Returns:
-                  None : if there are no services
-'''
-def insertHostServices(cur_host_id, services):
-    if services is None:
-        return None
-    for service in services:
-        cur.execute(f"select SERVICIOS_ID from servicios where HOST_ID ='{cur_host_id}' and port='{service[0]}'")
-        cur_service_id = cur.fetchone()
-        if cur_service_id is None:
-            try:
-                cur.execute(
-                    f"insert into servicios (port,protocol,HOST_ID) values ('{service[0]}','{service[1]}','{cur_host_id}')")
-                conn.commit()
-            except mariadb.DataError:
-                continue
-        cur.execute(f"select SERVICIOS_ID from servicios where HOST_ID ='{cur_host_id}' and port='{service[0]}'")
-        cur_service_id = cur.fetchone()[0]
-        try:
-            cur.execute(
-                f"insert into log_servicios (status,nombre,SERVICIOS_ID) values ('{service[2]}','{service[3]}','{cur_service_id}')")
-        except mariadb.IntegrityError:
+    seen = set()
+    for port, protocol, state, name in PORT_LINE.findall(text):
+        if (port, protocol) in seen:
             continue
-    conn.commit()
+        seen.add((port, protocol))
+        services.append({'port': port, 'protocol': protocol,
+                         'status': state, 'name': name or 'unknown'})
+    return services
 
 
-'''
-  Gets the mac address of the current machine
-
-          Parameters:
-                  filecontent (int): contains the data extracted from autorecon unsanitized
-            
-
-          Returns:
-                  None : if there are no mac addresses found
-                  mac_patt (String): the found pattern for the macc address
-'''
-def getMacAddress(filecontent):
-    mac_patt = re.compile(r"MAC Address: (?:[a-fA-F0-9]{2}:)+[a-fA-F0-9]{2}")
-    if mac_patt.search(filecontent):
-        return mac_patt.search(filecontent)[0].split()[2]
-    else:
-        return None
+def parse_mac(text):
+    match = MAC_LINE.search(text)
+    return match.group(1) if match else None
 
 
-'''
-  Inserts Host logs to logs
+def _get_or_create(model, **values):
+    obj = db.session.execute(db.select(model).filter_by(**values)).scalar_one_or_none()
+    if obj is None:
+        obj = model(**values)
+        db.session.add(obj)
+        db.session.flush()
+    return obj
 
-          Parameters:
-                  cur_host_id (int): cur host id
-                  hardware_address (int): H-address of the current machine, None if no H-address
 
-          Returns:
-                  Nothing
-'''
-def insertHostLogs(cur_host_id, hardware_address):
-    cur.execute(f"select * from logs where HOST_ID={cur_host_id}")
-    if cur.fetchone() == None:
-        print(f"Inserting host with Mac Address: {hardware_address}")
-        cur.execute(f"insert into logs (HOST_ID,HADDRS,STATUS) values ('{cur_host_id}','{hardware_address}','online')")
-        conn.commit()
-    else:
-        cur.execute(f"select * from logs where HADDRS='{hardware_address}' and HOST_ID={cur_host_id}")
-        if cur.fetchone() == None:
-            cur.execute(f"select * from logs where HOST_ID={cur_host_id}")
-            print("!!!ALERT!!!: A Host has changed")
-            print(f"Old Mac Address:{cur.fetchone()[0]} New Mac Address: {hardware_address}")
-            print(f"Inserting host with Mac Address: {hardware_address}")
-        cur.execute(f"insert into logs (HOST_ID,HADDRS,STATUS) values ('{cur_host_id}','{hardware_address}','online')")
-        conn.commit()
+def _scan_time(client):
+    """One timestamp for the whole scan, always later than the client's previous scan."""
+    now = datetime.now().replace(microsecond=0)
+    if client.CLIENT_ID is None:
+        return now
+    last = db.session.execute(
+        db.select(db.func.max(HostLog.TIMESTAMP))
+        .join(Host, Host.HOST_ID == HostLog.HOST_ID)
+        .where(Host.CLIENT_ID == client.CLIENT_ID)
+    ).scalar()
+    if last is not None and last >= now:
+        return last + timedelta(seconds=1)
+    return now
 
-'''
-  Inserts client ip to clientes
 
-          Parameters:
-                  client (int): current client ip address
-                  
-
-          Returns:
-                  client_id (int): the id generated for the current client
-'''
-def insertClientIP(client):
+def ingest_client(results_dir, client_ip):
+    """Load every host scan of one client. Returns the number of hosts loaded."""
+    hosts_dir = os.path.join(results_dir, client_ip, 'results')
     try:
-        cur.execute(f"insert into clientes (IP_VPN) values ('{client}')")
-        conn.commit()
-    except mariadb.IntegrityError:
-        print(f'Already added {client} as a client ip skipping insertion...')
-    finally:
-        cur.execute(f"select CLIENT_ID from clientes where IP_VPN ='{client}'")
-        for CLIENT_ID in cur:
-            client_id = CLIENT_ID[0]
-        return client_id
-
-
-'''
-  Creates the relation betewen client and host
-
-          Parameters:
-                 cur_host_ip (int): contains current host ip address
-                 cur_client_id (int): contains current client id
-                cur_client_ip (int): contains current client ip address
-
-
-          Returns:
-                  host_id (int): the id generated from the relation
-'''
-def insertHostIP(cur_host_ip, cur_client_id, cur_client_ip):
-    try:
-        cur.execute(f"insert into host (HOST_IP,CLIENT_ID) values ('{cur_host_ip}','{cur_client_id}')")
-        conn.commit()
-    except mariadb.IntegrityError:
-        print(f'This host: {cur_host_ip} already has a relation with client: {cur_client_ip}. Skipping insertion.')
-    finally:
-        cur.execute(f"select HOST_ID from host where HOST_IP='{cur_host_ip}' and CLIENT_ID='{cur_client_id}'")
-        for HOST_ID in cur:
-            host_id = HOST_ID[0]
-        return host_id
-
-
-def main():
-    hosts = os.listdir("/home/client_rrsync/results/finished/")
-    print(f"Starting insertion at {datetime.datetime.now()}")
-    if not hosts:
-        print('Nothing to insert')
+        host_names = sorted(os.listdir(hosts_dir))
+    except FileNotFoundError:
+        log.warning('No results folder for client %s; skipping.', client_ip)
         return 0
-    for cur_client_ip in hosts:
+
+    client = _get_or_create(Client, IP_VPN=client_ip)
+    scan_time = _scan_time(client)
+    loaded = 0
+    for host_ip in host_names:
+        if not SAFE_NAME.match(host_ip):
+            log.warning('Skipping unexpected folder %r for client %s.', host_ip, client_ip)
+            continue
+        scan_file = os.path.join(hosts_dir, host_ip, SCAN_FILE)
         try:
-            for cur_host_ip in os.listdir('/home/client_rrsync/results/' + cur_client_ip + '/results/'):
-                try:
-                    current_file = open(
-                        '/home/client_rrsync/results/' + cur_client_ip + '/results/' + cur_host_ip + '/scans/_full_tcp_nmap.txt')
-                    filecontent = current_file.read()
-                    cur_client_id = insertClientIP(cur_client_ip)
-                    cur_host_id = insertHostIP(cur_host_ip, cur_client_id, cur_client_ip)
-                    services = getHostServicesInfo(filecontent)
-                    cur_host_service_id = insertHostServices(cur_host_id, services)
-                    hardware_address = getMacAddress(filecontent)
-                    insertHostLogs(cur_host_id, hardware_address)
-                    current_file.close()
-                except FileNotFoundError as err:
-                    print(f"current directory: {cur_host_ip} doesn't have the scan folder...skipping.")
-                    current_file.close()
-                    pass
-        except FileNotFoundError as err:
-            print(f"Current folder: {cur_client_ip} doesn't have a valid directory ignoring...")
-            current_file.close()
-            pass
-        removeFinishedScan(cur_client_ip)
+            with open(scan_file, encoding='utf-8', errors='replace') as handle:
+                text = handle.read()
+        except FileNotFoundError:
+            log.info('Host %s of client %s has no full TCP scan; skipping.', host_ip, client_ip)
+            continue
+
+        host = _get_or_create(Host, HOST_IP=host_ip, CLIENT_ID=client.CLIENT_ID)
+        db.session.add(HostLog(HOST_ID=host.HOST_ID, HADDRS=parse_mac(text),
+                               STATUS='online', TIMESTAMP=scan_time))
+        for found in parse_services(text):
+            service = _get_or_create(Service, HOST_ID=host.HOST_ID,
+                                     PORT=found['port'], PROTOCOL=found['protocol'])
+            db.session.add(ServiceLog(SERVICIOS_ID=service.SERVICIOS_ID, TIMESTAMP=scan_time,
+                                      STATUS=found['status'], NOMBRE=found['name']))
+        loaded += 1
+    return loaded
 
 
+def ingest_finished_scans(results_dir):
+    """Load every client that has a finished marker. Safe to call from a request or cron."""
+    summary = {'clients': 0, 'hosts': 0}
+    if not _ingest_lock.acquire(blocking=False):
+        return summary  # another thread is already loading
+    try:
+        finished_dir = os.path.join(results_dir, 'finished')
+        try:
+            markers = sorted(os.listdir(finished_dir))
+        except FileNotFoundError:
+            return summary
 
+        for client_ip in markers:
+            if not SAFE_NAME.match(client_ip):
+                log.warning('Skipping unexpected marker %r.', client_ip)
+                continue
+            try:
+                hosts = ingest_client(results_dir, client_ip)
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+                log.exception('Loading results for client %s failed; will retry.', client_ip)
+                continue
+            try:
+                os.remove(os.path.join(finished_dir, client_ip))
+            except OSError:
+                log.exception('Could not remove the finished marker for %s.', client_ip)
+            summary['clients'] += 1
+            summary['hosts'] += hosts
+        return summary
+    finally:
+        _ingest_lock.release()

@@ -4,28 +4,28 @@ Copyright (c) 2019 - present AppSeed.us
 """
 
 from flask_wtf import FlaskForm
-from wtforms import TextField, PasswordField
-from wtforms.validators import Email, DataRequired
+from wtforms import PasswordField, StringField
+from wtforms.validators import DataRequired, Email, Length
 
 # login and registration
 
 
 class LoginForm(FlaskForm):
-    username = TextField('Username',
-                         id='username_login',
-                         validators=[DataRequired()])
+    username = StringField('Username',
+                           id='username_login',
+                           validators=[DataRequired()])
     password = PasswordField('Password',
                              id='pwd_login',
                              validators=[DataRequired()])
 
 
 class CreateAccountForm(FlaskForm):
-    username = TextField('Username',
-                         id='username_create',
-                         validators=[DataRequired()])
-    email = TextField('Email',
-                      id='email_create',
-                      validators=[DataRequired(), Email()])
+    username = StringField('Username',
+                           id='username_create',
+                           validators=[DataRequired(), Length(max=64)])
+    email = StringField('Email',
+                        id='email_create',
+                        validators=[DataRequired(), Email(), Length(max=64)])
     password = PasswordField('Password',
                              id='pwd_create',
-                             validators=[DataRequired()])
+                             validators=[DataRequired(), Length(min=8, max=128)])

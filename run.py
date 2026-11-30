@@ -1,46 +1,23 @@
-import time
-
-import flask
+from dotenv import load_dotenv
 from flask_migrate import Migrate
-from sys import exit
-from decouple import config
-from apps.config import config_dict
-from apps import create_app, db
+from sqlalchemy.engine import make_url
 
+load_dotenv()
 
-# WARNING: Don't run with debug turned on in production!
-DEBUG = config('DEBUG', default=True, cast=bool)
+from apps import create_app, db  # noqa: E402  (settings are read from the environment)
+from apps.config import config_dict, env_flag  # noqa: E402
 
-# The configuration
-get_config_mode = 'Debug' if DEBUG else 'Production'
-
-try:
-
-    # Load the configuration using the default values
-    app_config = config_dict[get_config_mode.capitalize()]
-
-except KeyError:
-    exit('Error: Invalid <config_mode>. Expected values [Debug, Production] ')
+# Never run with DEBUG=True in production.
+DEBUG = env_flag('DEBUG')
+app_config = config_dict['Debug' if DEBUG else 'Production']
 
 app = create_app(app_config)
-
-
-@app.context_processor
-def inject_stage_and_region():
-    ip_address = flask.request.remote_addr
-    return dict(stage="alpha", region="NA",server_address=ip_address+':5000')
 Migrate(app, db)
 
 if DEBUG:
-    app.logger.info('DEBUG       = ' + str(DEBUG))
-    app.logger.info('Environment = ' + get_config_mode)
-    app.logger.info('DBMS        = ' + app_config.SQLALCHEMY_DATABASE_URI)
+    app.logger.info('DEBUG = True')
+    app.logger.info('Database = %s',
+                    make_url(app_config.SQLALCHEMY_DATABASE_URI).render_as_string(hide_password=True))
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     app.run()
-
-
-
-
-
-

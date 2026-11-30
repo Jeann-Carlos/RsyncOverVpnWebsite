@@ -35,3 +35,4 @@ apps/static/assets/.temp
 # local secrets and IDE files
 .env
 .idea/
+.venv/

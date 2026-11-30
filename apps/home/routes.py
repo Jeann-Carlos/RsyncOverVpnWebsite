@@ -1,132 +1,85 @@
-import threading
-from flask import render_template, url_for, request
-from flask_login import login_required
-from jinja2 import TemplateNotFound
-from werkzeug.utils import redirect
-from flask_login import current_user
+from flask import abort, current_app, redirect, render_template, url_for
+from flask_login import current_user, login_required
+
+from apps import db
+from apps.authentication.models import Client
 from apps.home import blueprint, serverprocess
-from apps.home.queries import servers_template_handler, client_template_handler, client_services_template_handler, \
-    server_alert_template_handler
+from apps.home.queries import (
+    client_services_template_handler,
+    client_template_handler,
+    find_host,
+    server_alert_template_handler,
+    servers_template_handler,
+)
+
+
+def owned_client_or_404(server):
+    """Return the client with VPN address `server` if the current user may see it."""
+    client = db.session.execute(db.select(Client).filter_by(IP_VPN=server)).scalar_one_or_none()
+    if client is None or current_user.CLIENT_ID != client.CLIENT_ID:
+        abort(404)
+    return client
 
 
 @blueprint.route('/servers')
 @login_required
 def index():
-    """
-    Displays the servers page for the logged-in user. Also reloads server scans if needed
+    """Servers the logged-in user can see. Loads finished scans first when enabled."""
+    if current_app.config.get('INGEST_ON_REQUEST', True):
+        try:
+            serverprocess.ingest_finished_scans(current_app.config['RESULTS_DIR'])
+        except Exception:
+            db.session.rollback()
+            current_app.logger.exception('Loading scan results failed')
 
-    Returns:
-        A rendered template for the servers page.
-    """
-    serverprocess.main()
-    # Display server data
     server_host_data = servers_template_handler(current_user)
-    segment = get_segment(request)
-    return render_template("home/servers.html", segment=segment, server_host_data=server_host_data)
-
-
-@blueprint.route('login.html')
-def login_redirection():
-    """
-    Redirects the user to the login page.
-
-    Returns:
-        A redirect to the login page.
-    """
-    return redirect(url_for('authentication_blueprint.login'))
-
-
-@blueprint.route('register.html')
-def register_redirection():
-    """
-    Redirects the user to the registration page.
-
-    Returns:
-        A redirect to the registration page.
-    """
-    return redirect(url_for('authentication_blueprint.register'))
+    return render_template('home/servers.html', segment='servers',
+                           server_host_data=server_host_data)
 
 
 @blueprint.route('/servers/<server>')
 @login_required
 def server_template(server):
-    """
-    Displays the server page for the logged-in user.
-
-    Args:
-        server: The VPN IP address of the server.
-
-    Returns:
-        A rendered template for the server page.
-    """
-    try:
-        segment = get_segment(request)
-        client_host_data, client_log_host_data = client_template_handler(segment)
-        return render_template("home/server.html", segment=segment, client_host_data=client_host_data,
-                               client_log_host_data=client_log_host_data)
-
-    except TemplateNotFound:
-        return render_template('home/page-404.html'), 404
-
-    except:
-        return render_template('home/page-500.html'), 500
-
-
-@blueprint.route('/servers/<server>/<clientip>')
-@login_required
-def client_services_template(server, clientip):
-    """
-    Displays the client services page for the logged-in user.
-
-    Args:
-        server: The VPN IP address of the server.
-        clientip: The IP address of the client.
-
-    Returns:
-        A rendered template for the client services page.
-    """
-    try:
-        segment = get_segment(request)
-        client_latest_services_data, client_all_services_data = client_services_template_handler(server, segment)
-        return render_template("home/client_services.html", server=server, segment=segment,
-                               client_latest_services_data=client_latest_services_data,
-                               client_all_services_data=client_all_services_data)
-
-    except TemplateNotFound:
-        return render_template('home/page-404.html'), 404
-
-    except:
-        return render_template('home/page-500.html'), 500
+    """Hosts found behind one server, with their latest status."""
+    client = owned_client_or_404(server)
+    client_host_data, client_log_host_data = client_template_handler(client.CLIENT_ID)
+    return render_template('home/server.html', segment='servers', server=server,
+                           client_host_data=client_host_data,
+                           client_log_host_data=client_log_host_data)
 
 
 @blueprint.route('/servers/<server>/alerts')
 @login_required
 def server_alerts_template(server):
-    """
-    Displays the alerts page for the logged-in user.
-
-    Args:
-        server: The VPN IP address of the server.
-
-    Returns:
-        A rendered template for the alerts page.
-    """
-
-    latest_server_alert_data, added_server_services_alert_data, removed_server_services_alert_data = server_alert_template_handler(server)
-    return render_template('home/alerts.html', segment=server, latest_server_alert_data=latest_server_alert_data,
-                           added_server_services_alert_data=added_server_services_alert_data,
-                           removed_server_services_alert_data=removed_server_services_alert_data)
+    """What changed between the last two scans of one server."""
+    client = owned_client_or_404(server)
+    latest, added, removed = server_alert_template_handler(client.CLIENT_ID)
+    return render_template('home/alerts.html', segment='servers', server=server,
+                           latest_server_alert_data=latest,
+                           added_server_services_alert_data=added,
+                           removed_server_services_alert_data=removed)
 
 
-def get_segment(request):
-    try:
+@blueprint.route('/servers/<server>/<clientip>')
+@login_required
+def client_services_template(server, clientip):
+    """Open ports of one host, latest state first, then the full history."""
+    client = owned_client_or_404(server)
+    host = find_host(client.CLIENT_ID, clientip)
+    if host is None:
+        abort(404)
+    latest, history = client_services_template_handler(host.HOST_ID)
+    return render_template('home/client_services.html', segment='servers',
+                           server=server, clientip=clientip,
+                           client_latest_services_data=latest,
+                           client_all_services_data=history)
 
-        segment = request.path.split('/')[-1]
 
-        if segment == '':
-            segment = 'servers'
+@blueprint.route('/login.html')
+def login_redirection():
+    return redirect(url_for('authentication_blueprint.login'))
 
-        return segment
 
-    except:
-        return None
+@blueprint.route('/register.html')
+def register_redirection():
+    return redirect(url_for('authentication_blueprint.register'))

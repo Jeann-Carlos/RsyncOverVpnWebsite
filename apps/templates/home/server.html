@@ -1,140 +1,47 @@
 {% extends 'layouts/base.html' %}
+{% from 'includes/macros.html' import page_header, table_card, empty_row %}
 
-{% block title %} Servers {% endblock title %}
+{% block title %} {{ server }} {% endblock title %}
 
 {% block content %}
 
- {% include "includes/file_directory.html" %}
+  {{ page_header(server, [('Servers', url_for('home_blueprint.index')), (server, None)]) }}
 
-
-  <!-- Page content -->
   <div class="container-fluid mt--6">
-    <div class="row">
-      <div class="col">
-        <div class="card">
-          <!-- Card header -->
-          <div class="card-header border-0">
-            <h3 class="mb-0">Clients</h3>
-          </div>
-          <!-- Light table -->
-          <div class="table-responsive">
-            <table class="table align-items-center table-flush">
-              <thead class="thead-light">
-                <tr>
-                  <th scope="col" class="sort" data-sort="clientip">Client Ip</th>
-                  <th scope="col" class="sort" data-sort="clientlog">Client Log</th>
-                  <th scope="col" class="sort" data-sort="services">Services</th>
-                  <th scope="col" class="sort" data-sort="services">Alerts</th>
-                </tr>
-              </thead>
-              <tbody class="list">
-              {% for entry in client_host_data %}
-               <tr>
-                <th scope="row">
-                      <div class="media align-items-center">
-                        <a href="http://{{server_address}}/servers/{{segment}}/{{entry[0]}}" class="avatar rounded-circle mr-3">
-                          <i class="ni ni-world"></i>
-                        </a>
-                        <div class="media-body">
-                          <span class="name mb-0 text-sm">{{entry[0]}}</span>
-                        </div>
-                      </div>
-                    </th>
-                 <td class="clientlog">
-                    {{entry[1]}}
-                </td>
-                <td class="services">
-                    {{entry[2]}}
-                </td>
-                    <td class="alerts">
-                    {{entry[2]}}
-                </td>
-               </tr>
-              {% endfor %}
-              </tbody>
-            </table>
-          </div>
+    <p>
+      <a class="btn btn-sm btn-neutral" href="{{ url_for('home_blueprint.server_alerts_template', server=server) }}">
+        Changes since the previous scan
+      </a>
+    </p>
 
-          <!-- Card footer -->
-          <div class="card-footer py-4">
-            <nav aria-label="...">
-              <ul class="pagination justify-content-end mb-0">
-                <li class="page-item disabled">
-                  <a class="page-link" href="#" tabindex="-1">
-                    <i class="fas fa-angle-left"></i>
-                    <span class="sr-only">Previous</span>
-                  </a>
-                </li>
-                <li class="page-item active">
-                  <a class="page-link" href="#">1</a>
-                </li>
-                <li class="page-item">
-                  <a class="page-link" href="#">2 <span class="sr-only">(current)</span></a>
-                </li>
-                <li class="page-item"><a class="page-link" href="#">3</a></li>
-                <li class="page-item">
-                  <a class="page-link" href="#">
-                    <i class="fas fa-angle-right"></i>
-                    <span class="sr-only">Next</span>
-                  </a>
-                </li>
-              </ul>
-            </nav>
-          </div>
-        </div>
-      </div>
-    </div>
+    {% call table_card('Hosts behind ' ~ server, ['Host IP', 'Times seen', 'Services']) %}
+      {% for host_ip, times_seen, services in client_host_data %}
+        <tr>
+          <th scope="row">
+            <a href="{{ url_for('home_blueprint.client_services_template', server=server, clientip=host_ip) }}" class="name mb-0 text-sm">{{ host_ip }}</a>
+          </th>
+          <td>{{ times_seen }}</td>
+          <td>{{ services }}</td>
+        </tr>
+      {% else %}
+        {{ empty_row(3, 'No scan results for this server yet.') }}
+      {% endfor %}
+    {% endcall %}
+
+    {% call table_card('Latest status per host', ['Host IP', 'MAC address', 'Last seen', 'Status']) %}
+      {% for host_ip, mac, last_seen, status in client_log_host_data %}
+        <tr>
+          <th scope="row">
+            <a href="{{ url_for('home_blueprint.client_services_template', server=server, clientip=host_ip) }}" class="name mb-0 text-sm">{{ host_ip }}</a>
+          </th>
+          <td>{{ mac or 'Unknown' }}</td>
+          <td>{{ last_seen }}</td>
+          <td>{{ status }}</td>
+        </tr>
+      {% else %}
+        {{ empty_row(4) }}
+      {% endfor %}
+    {% endcall %}
   </div>
 
-<div class="row">
-      <div class="container-fluid mt 6">
-        <div class="card">
-          <!-- Card header -->
-          <div class="card-header border-0">
-            <h3 class="mb-0">Client Log</h3>
-          </div>
-          <!-- Light table -->
-          <div class="table-responsive">
-            <table class="table align-items-center table-flush">
-              <thead class="thead-light">
-                <tr>
-                  <th scope="col" class="sort" data-sort="clientip">Client Ip</th>
-                  <th scope="col" class="sort" data-sort="clientlog">Client Log</th>
-                  <th scope="col" class="sort" data-sort="services">Status</th>
-                      <th scope="col" class="sort" data-sort="services">Parent Host</th>
-                </tr>
-              </thead>
-              <tbody class="list">
-              {% for entry in client_log_host_data %}
-               <tr>
-                <th scope="row">
-                      <div class="media align-items-center">
-                        <a href="http://{{server_address}}/servers/{{segment}}/{{entry[0]}}" class="avatar rounded-circle mr-3">
-                          <i class="ni ni-world"></i>
-                        </a>
-                        <div class="media-body">
-                          <span class="name mb-0 text-sm">{{entry[0]}}</span>
-                        </div>
-                      </div>
-                    </th>
-                 <td class="timestamp">
-                    {{entry[1]}}
-                </td>
-                <td class="status">
-                    {{entry[2]}}
-                </td>
-                   <td class="parent_ip">
-                    {{entry[3]}}
-                   </td>
-               </tr>
-              {% endfor %}
-              </tbody>
-            </table>
-  </div>
-        </div>
-      </div>
-</div>
 {% endblock content %}
-
-<!-- Specific JS goes HERE -->
-{% block javascripts %}{% endblock javascripts %}

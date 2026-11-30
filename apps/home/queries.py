@@ -1,135 +1,186 @@
-from apps.authentication.util import fetch_to_list
-from database_cursor import conn,cur
-def servers_template_handler(current_user):
+"""Read-only queries behind the dashboard pages.
+
+Every function takes a CLIENT_ID that the caller has already checked belongs to
+the current user, and returns plain lists so the templates can unpack rows.
+"""
+
+from sqlalchemy import Integer, cast, func, select
+from sqlalchemy.orm import aliased
+
+from apps import db
+from apps.authentication.models import Client, Host, HostLog, Service, ServiceLog
+
+
+def _rows(statement):
+    return [list(row) for row in db.session.execute(statement)]
+
+
+def _latest_two(statement):
+    """The two most recent distinct timestamps from a one-column select."""
+    values = db.session.execute(statement.distinct().order_by(statement.selected_columns[0].desc())
+                                .limit(2)).scalars().all()
+    latest = values[0] if values else None
+    previous = values[1] if len(values) > 1 else None
+    return latest, previous
+
+
+def servers_template_handler(user):
+    """[CLIENT_ID, IP_VPN, hosts, services, alerts] for the server the user may see."""
+    if user.CLIENT_ID is None:
+        return []
+    rows = _rows(
+        select(Client.CLIENT_ID, Client.IP_VPN,
+               func.count(Host.HOST_ID.distinct()),
+               func.count(Service.SERVICIOS_ID.distinct()))
+        .select_from(Client)
+        .outerjoin(Host, Host.CLIENT_ID == Client.CLIENT_ID)
+        .outerjoin(Service, Service.HOST_ID == Host.HOST_ID)
+        .where(Client.CLIENT_ID == user.CLIENT_ID)
+        .group_by(Client.CLIENT_ID, Client.IP_VPN)
+    )
+    for row in rows:
+        hosts, added, removed = server_alert_template_handler(row[0])
+        row.append(len(hosts) + len(added) + len(removed))
+    return rows
+
+
+def server_alert_template_handler(client_id):
+    """What changed between the client's last two scans.
+
+    Returns (hosts, added_services, removed_services):
+      hosts:    [HOST_IP, MAC, STATUS, TIMESTAMP] new or changed in the latest scan
+      services: [HOST_IP, PORT, PROTOCOL, NAME, STATUS, TIMESTAMP]
+    With only one scan, everything in it counts as new.
     """
-    Retrieves data about the servers and connected devices for the current user.
+    latest, previous = _latest_two(
+        select(HostLog.TIMESTAMP)
+        .join(Host, Host.HOST_ID == HostLog.HOST_ID)
+        .where(Host.CLIENT_ID == client_id)
+    )
+    hosts = []
+    if latest is not None:
+        now, before = aliased(HostLog), aliased(HostLog)
+        statement = (
+            select(Host.HOST_IP, now.HADDRS, now.STATUS, now.TIMESTAMP)
+            .join(now, now.HOST_ID == Host.HOST_ID)
+            .where(Host.CLIENT_ID == client_id, now.TIMESTAMP == latest)
+            .order_by(Host.HOST_IP)
+        )
+        if previous is not None:
+            unchanged = (
+                select(before.LOG_ID)
+                .where(before.HOST_ID == now.HOST_ID,
+                       before.TIMESTAMP == previous,
+                       before.STATUS.is_not_distinct_from(now.STATUS),
+                       before.HADDRS.is_not_distinct_from(now.HADDRS))
+            )
+            statement = statement.where(~unchanged.exists())
+        hosts = _rows(statement)
 
-    Returns:
-        A list of lists containing the following information for each server:
-            CLIENT_ID: The ID of the client associated with the servers of the current client.
-            IP_VPN: The VPN IP address of the servers of the current client.
-            connected_devices: The number of connected devices to the servers of the current client.
-            services: The number of services running on the servers of the current client.
+    latest, previous = _latest_two(
+        select(ServiceLog.TIMESTAMP)
+        .join(Service, Service.SERVICIOS_ID == ServiceLog.SERVICIOS_ID)
+        .join(Host, Host.HOST_ID == Service.HOST_ID)
+        .where(Host.CLIENT_ID == client_id)
+    )
+    added = _service_difference(client_id, latest, previous) if latest is not None else []
+    removed = _service_difference(client_id, previous, latest) if previous is not None else []
+    return hosts, added, removed
+
+
+def _service_difference(client_id, in_scan, not_in_scan):
+    """Service states recorded at `in_scan` with no identical state at `not_in_scan`."""
+    log, other = aliased(ServiceLog), aliased(ServiceLog)
+    statement = (
+        select(Host.HOST_IP, Service.PORT, Service.PROTOCOL, log.NOMBRE, log.STATUS, log.TIMESTAMP)
+        .join(Service, Service.SERVICIOS_ID == log.SERVICIOS_ID)
+        .join(Host, Host.HOST_ID == Service.HOST_ID)
+        .where(Host.CLIENT_ID == client_id, log.TIMESTAMP == in_scan)
+        .order_by(Host.HOST_IP, cast(Service.PORT, Integer))
+    )
+    if not_in_scan is not None:
+        same = (
+            select(other.SERVICIOS_ID)
+            .where(other.SERVICIOS_ID == log.SERVICIOS_ID,
+                   other.TIMESTAMP == not_in_scan,
+                   other.STATUS.is_not_distinct_from(log.STATUS),
+                   other.NOMBRE.is_not_distinct_from(log.NOMBRE))
+        )
+        statement = statement.where(~same.exists())
+    return _rows(statement)
+
+
+def find_host(client_id, host_ip):
+    return db.session.execute(
+        select(Host).filter_by(CLIENT_ID=client_id, HOST_IP=host_ip)
+    ).scalar_one_or_none()
+
+
+def client_services_template_handler(host_id):
+    """(latest state per service, full history) as [NAME, TIMESTAMP, STATUS, PORT, PROTOCOL]."""
+    newest_first = func.row_number().over(
+        partition_by=ServiceLog.SERVICIOS_ID,
+        order_by=ServiceLog.TIMESTAMP.desc(),
+    ).label('newest_first')
+    ranked = (
+        select(ServiceLog.NOMBRE, ServiceLog.TIMESTAMP, ServiceLog.STATUS,
+               Service.PORT, Service.PROTOCOL, newest_first)
+        .join(Service, Service.SERVICIOS_ID == ServiceLog.SERVICIOS_ID)
+        .where(Service.HOST_ID == host_id)
+        .subquery()
+    )
+    latest = _rows(
+        select(ranked.c.NOMBRE, ranked.c.TIMESTAMP, ranked.c.STATUS, ranked.c.PORT, ranked.c.PROTOCOL)
+        .where(ranked.c.newest_first == 1)
+        .order_by(cast(ranked.c.PORT, Integer))
+    )
+    history = _rows(
+        select(ServiceLog.NOMBRE, ServiceLog.TIMESTAMP, ServiceLog.STATUS,
+               Service.PORT, Service.PROTOCOL)
+        .join(Service, Service.SERVICIOS_ID == ServiceLog.SERVICIOS_ID)
+        .where(Service.HOST_ID == host_id)
+        .order_by(ServiceLog.TIMESTAMP.desc(), cast(Service.PORT, Integer))
+    )
+    return latest, history
+
+
+def client_template_handler(client_id):
+    """Hosts behind one client.
+
+    Returns (hosts, latest_status):
+      hosts:         [HOST_IP, times seen, services]
+      latest_status: [HOST_IP, MAC, last seen, status]; hosts missing from the
+                     latest scan are reported as such instead of 'online'.
     """
-    cur.execute("select CLIENT_ID,IP_VPN,count(distinct HOST_ID) connected_devices,count(distinct SERVICIOS_ID) services from (select host.HOST_ID,HOST_IP,CLIENT_ID,IP_VPN,SERVICIOS_ID,PORT,PROTOCOL,USERNAME from host natural join clientes c  left join servicios s on host.HOST_ID = s.HOST_ID "
-                f"natural join usuarios u) as t1 where t1.USERNAME='{current_user.USERNAME}' group by CLIENT_ID ")
-    latest_server_host_data = fetch_to_list(cur.fetchall())
-    for server in latest_server_host_data:
-        alerts_number = get_server_alert_count(server[1])
-        server.insert(4,alerts_number)
-    return latest_server_host_data
+    hosts = _rows(
+        select(Host.HOST_IP,
+               func.count(HostLog.LOG_ID.distinct()),
+               func.count(Service.SERVICIOS_ID.distinct()))
+        .outerjoin(HostLog, HostLog.HOST_ID == Host.HOST_ID)
+        .outerjoin(Service, Service.HOST_ID == Host.HOST_ID)
+        .where(Host.CLIENT_ID == client_id)
+        .group_by(Host.HOST_ID, Host.HOST_IP)
+        .order_by(Host.HOST_IP)
+    )
 
-
-def get_server_alert_count(server):
-    a,b,c = server_alert_template_handler(server)
-    return len(a)+len(b)+len(c)
-
-
-def server_alert_template_handler(server):
-    """
-     Retrieves data about the latest server alert and any added or removed services for a specific server.
-
-     Args:
-         server: The VPN IP address of the server to retrieve data for.
-
-     Returns:
-         A list of lists contaiting the following for each entry:
-
-             latest_server_alert_data: The data for the latest server alert. Each list contains the following information:
-                 NAME: The name of the server.
-                 HADDRS: The hardware address of the server.
-                 DATETIME: The timestamp of the server alert.
-                 STATUS: The status of the server alert.
-                  OST_IP: The IP of the computer that holds of the service.
-
-             added_server_services_alert_data: The data for any services that have been added since the previous server alert. Each list contains the following information:
-                 NAME: The name of the service.
-                 STATUS: The status of the service.
-                 TIMESTAMP: The timestamp of the service.
-                 PORT: The port number used by the service.
-                 PROTOCOL: The protocol used by the service.
-                 IP_VPN: The VPN IP address of the server.
-                 HOST_IP: The IP of the computer that holds of the service.
-
-             removed_server_services_alert_data: The data for any services that have been removed since the previous server alert. Each list contains the following information:
-                 NAME: The name of the service.
-                 STATUS: The status of the service.
-                 TIMESTAMP: The timestamp of the service.
-                 PORT: The port number used by the service.
-                 PROTOCOL: The protocol used by the service.
-                 IP_VPN: The VPN IP address of the server.
-                 HOST_IP: The IP of the computer that holds of the service.
-     """
-
-    cur.execute(f"select  distinct t.HADDRS,(SELECT MAX(TIMESTAMP) FROM logs WHERE ls.HADDRS=t.HADDRS AND t.STATUS=ls.STATUS AND ls.HOST_ID = t.HOST_ID) as TIMESTAMP,t.STATUS,HOST_IP from (select HADDRS,STATUS,HOST_IP ,HOST_ID from logs natural join host natural join clientes where TIMESTAMP=(select max(TIMESTAMP) from logs natural join host h natural join clientes c where c.IP_VPN='{server}') and IP_VPN='{server}'"
-                f"except select HADDRS,STATUS,HOST_IP,HOST_ID from logs natural join host natural join clientes where TIMESTAMP=(select distinct TIMESTAMP as timestamp2 from logs natural join host h2 natural join clientes where IP_VPN='{server}' order by TIMESTAMP desc limit 1 offset 1) and IP_VPN='{server}') t JOIN logs ls ON  t.HOST_ID=ls.HOST_ID")
-    latest_server_alert_data =  fetch_to_list(cur.fetchall())
-    cur.execute(f"select distinct  ls.NOMBRE,ls.STATUS,(SELECT MAX(TIMESTAMP) FROM log_servicios WHERE NOMBRE=ls.NOMBRE AND STATUS=ls.STATUS AND ls.SERVICIOS_ID = t.SERVICIOS_ID)  AS TIMESTAMP,PORT,PROTOCOL,IP_VPN,t.HOST_IP from( select NOMBRE,STATUS,PORT,PROTOCOL,IP_VPN,SERVICIOS_ID,HOST_IP from log_servicios natural join  servicios  natural join host natural join clientes where TIMESTAMP=(select max(TIMESTAMP) from log_servicios naural natural join servicios natural join host h natural join clientes c where c.IP_VPN='{server}') and IP_VPN='{server}' "
-       f"except select  NOMBRE,STATUS,PORT,PROTOCOL,IP_VPN,SERVICIOS_ID,HOST_IP from log_servicios natural join servicios  natural join host natural join clientes where TIMESTAMP=(select distinct TIMESTAMP as timestamp2 from log_servicios natural join servicios natural join host h2 natural join clientes where IP_VPN='{server}' order by TIMESTAMP desc limit 1 offset 1) and IP_VPN='{server}') t JOIN log_servicios ls ON t.NOMBRE=ls.NOMBRE AND t.STATUS=ls.STATUS AND t.SERVICIOS_ID=ls.SERVICIOS_ID")
-    added_server_services_alert_data =fetch_to_list(cur.fetchall())
-    cur.execute(f"select distinct ls.NOMBRE,ls.STATUS,(SELECT MAX(TIMESTAMP) FROM log_servicios WHERE NOMBRE=ls.NOMBRE AND STATUS=ls.STATUS AND ls.SERVICIOS_ID = t.SERVICIOS_ID)  AS TIMESTAMP,PORT,PROTOCOL,IP_VPN,HOST_IP,t.HOST_IP from(  select  NOMBRE,STATUS,PORT,PROTOCOL,IP_VPN,SERVICIOS_ID,HOST_IP from log_servicios natural join servicios  natural join host natural join clientes where TIMESTAMP=(select distinct TIMESTAMP as timestamp2 from log_servicios natural join servicios natural join  host h2 natural join clientes where IP_VPN='{server}' order by TIMESTAMP desc limit 1 offset 1) and IP_VPN='{server}'"
-F"except select NOMBRE,STATUS,PORT,PROTOCOL,IP_VPN,SERVICIOS_ID,HOST_IP from log_servicios natural join servicios  natural join host natural join clientes where TIMESTAMP=(select max(TIMESTAMP) from log_servicios naural join servicios natural join host h natural join clientes c where c.IP_VPN='{server}' ) and IP_VPN='{server}' ) t JOIN log_servicios ls ON t.NOMBRE=ls.NOMBRE AND t.STATUS=ls.STATUS AND t.SERVICIOS_ID=ls.SERVICIOS_ID")
-    removed_server_services_alert_data = fetch_to_list(cur.fetchall())
-    return latest_server_alert_data,added_server_services_alert_data,removed_server_services_alert_data
-
-
-def client_services_template_handler(server,segment):
-    """
-        Retrieves data about the services for a specific client on a specific server.
-
-        Args:
-            server: The VPN IP address of the server.
-            segment: The IP address of the client.
-
-        Returns:
-             A list of lists contaiting the following for each entry:
-                client_latest_services_data: The data for the latest status of each service for the client. Each list contains the following information:
-                    NAME: The name of the service.
-                    TIMESTAMP: The timestamp of the service status.
-                    STATUS: The status of the service.
-                    PORT: The port number used by the service.
-                    PROTOCOL: The protocol used by the service.
-                    SERVICIOS_ID: The ID of the service.
-
-                client_all_services_data: The data for all the services for the client. Each lists contains the following information:
-                    NAME: The name of the service.
-                    TIMESTAMP: The timestamp of the service status.
-                    STATUS: The status of the service.
-                    PORT: The port number used by the service.
-                    PROTOCOL: The protocol used by the service.
-                    SERVICIOS_ID: The ID of the service.
-        """
-    cur.execute(f"select * from (select  NOMBRE,TIMESTAMP,STATUS,PORT,PROTOCOL,servicios.SERVICIOS_ID,row_number() over (partition by ls.SERVICIOS_ID order by  TIMESTAMP desc ) number from servicios "
-                f"join host h on servicios.HOST_ID = h.HOST_ID join log_servicios ls on servicios.SERVICIOS_ID = ls.SERVICIOS_ID join clientes c on c.CLIENT_ID = h.CLIENT_ID where HOST_IP='{segment}' and IP_VPN='{server}') as t where number=1")
-    client_latest_services_data= fetch_to_list(cur.fetchall())
-    cur.execute(f"select  NOMBRE,TIMESTAMP,STATUS,PORT,PROTOCOL,servicios.SERVICIOS_ID from servicios "
-        f"join host h on servicios.HOST_ID = h.HOST_ID join log_servicios ls on servicios.SERVICIOS_ID = ls.SERVICIOS_ID join clientes c on c.CLIENT_ID = h.CLIENT_ID where HOST_IP='{segment}' and IP_VPN='{server}'")
-    client_all_services_data=fetch_to_list(cur.fetchall())
-    return client_latest_services_data,client_all_services_data
-
-
-def client_template_handler(server):
-    """
-        Retrieves data about the hosts and logs for a specific client on a specific server.
-
-        Args:
-            server: The IP address of the server.
-
-        Returns:
-            A tuple containing two elements:
-                client_host_data: A list of lists containing data about the hosts for the client. Each list contains the following information:
-                    HOST_IP: The IP address of the host.
-                    NUMBER_OF_LOGS: The number of logs for the host.
-                    NUMBER_OF_SERVICES: The number of services for the host.
-
-                client_log_host_data: A list of lists containing data about the logs for the hosts for the client. Each list contains the following information:
-                    HADDRS: The hardware address of the host.
-                    TIMESTAMP: The timestamp of the log entry.
-                    STATUS: The status of the host.
-                    HOST_IP: The IP address of the host.
-    """
-    cur.execute(f"select HOST_IP,count(distinct LOG_ID), count(distinct SERVICIOS_ID) from host natural join clientes c natural join logs l  left join servicios on host.HOST_ID = servicios.HOST_ID where IP_VPN='{server}' group by HOST_IP")
-    client_host_data = fetch_to_list(cur.fetchall())
-    cur.execute(f"select HADDRS,TIMESTAMP, STATUS, HOST_IP from host natural join clientes c natural join logs l  left join servicios on host.HOST_ID = servicios.HOST_ID where IP_VPN='{server}' group by HOST_IP")
-    client_log_host_data = fetch_to_list(cur.fetchall())
-    return client_host_data , client_log_host_data
+    newest_first = func.row_number().over(
+        partition_by=HostLog.HOST_ID,
+        order_by=(HostLog.TIMESTAMP.desc(), HostLog.LOG_ID.desc()),
+    ).label('newest_first')
+    ranked = (
+        select(Host.HOST_IP, HostLog.HADDRS, HostLog.TIMESTAMP, HostLog.STATUS, newest_first)
+        .join(HostLog, HostLog.HOST_ID == Host.HOST_ID)
+        .where(Host.CLIENT_ID == client_id)
+        .subquery()
+    )
+    latest_status = _rows(
+        select(ranked.c.HOST_IP, ranked.c.HADDRS, ranked.c.TIMESTAMP, ranked.c.STATUS)
+        .where(ranked.c.newest_first == 1)
+        .order_by(ranked.c.HOST_IP)
+    )
+    if latest_status:
+        last_scan = max(row[2] for row in latest_status)
+        for row in latest_status:
+            if row[2] != last_scan:
+                row[3] = 'not in latest scan'
+    return hosts, latest_status
