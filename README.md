@@ -1,3 +1,8 @@
+# RsyncOverVpnWebsite
+
+Undergraduate research project (University of Puerto Rico, Río Piedras): secure remote access to restricted networks using OpenVPN tunnels and scheduled rsync, managed through a Flask and MariaDB web dashboard.
+
+Before running the dashboard, copy `.env.example` to `.env` and fill in your own database credentials and `SECRET_KEY`.
 <!-- TABLE OF CONTENTS -->
 <details>
 <summary><h2>Table of Contents</h2></summary>

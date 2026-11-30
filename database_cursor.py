@@ -1,3 +1,4 @@
+import os
 import sys
 
 import mariadb
@@ -6,7 +7,7 @@ import mariadb
 try:
     conn = mariadb.connect(
         user="root",
-        password="invlab",
+        password=os.environ.get("DB_PASS", ""),
         host="127.0.0.1",
         port=3306,
         database="invlab"
