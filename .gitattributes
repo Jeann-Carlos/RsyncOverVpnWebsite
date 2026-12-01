@@ -1,0 +1,3 @@
+# The Argon theme and the third-party libraries in apps/static/assets are
+# vendored, so keep them out of the GitHub language statistics.
+apps/static/assets/** linguist-vendored
